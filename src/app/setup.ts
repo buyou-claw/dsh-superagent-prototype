@@ -2,7 +2,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { UserError } from '../core/index.ts'
 import { SETUP_FIELDS, resolveDeployment, resolveFeishuBot, workerProbe, type Deployment, type Machine } from '../deployment.ts'
-import { agentVariables, applyEnvironment, verifyEnvironment, withoutDirectory, workerBin, writeEnvironment } from '../infra/environment.ts'
+import { verifyEnvironment, withoutDirectory, workerBin, workerEnvironment, writeEnvironment } from '../infra/environment.ts'
 import type { Settings, SettingsBlock } from '../policy.ts'
 import { SetupError, type SetupProblem } from '../setup.ts'
 
@@ -27,15 +27,24 @@ export class Setup {
   feishuProblem?: SetupProblem
   /** PATH with the worker shim directory removed so the host's own CLI calls invoke the real binaries. */
   private readonly path: string
-  /** Environment variables pointing agent subprocesses at the isolated git config and command shims. */
-  private readonly variables: Record<string, string | undefined>
-  private restoreEnvironment?: () => void
+  /** Disposer for the published worker-environment service. */
+  private published?: () => void
   constructor(private readonly host: SetupHost) {
     this.path = withoutDirectory(process.env.PATH ?? '', workerBin(host.machine.stateDir))
-    this.variables = agentVariables(host.machine.stateDir)
   }
-  /** Host command environment with agent git variables applied and the worker shim directory excluded from PATH. */
-  get commandEnvironment(): Record<string, string | undefined> { return { ...this.variables, PATH: this.path } }
+  /** Host command environment: the worker shim directory excluded from PATH, and ambient GitHub tokens stripped. */
+  get commandEnvironment(): Record<string, string | undefined> { return { PATH: this.path, GH_TOKEN: undefined, GITHUB_TOKEN: undefined } }
+  /** The entries a worker command carries, stamped per spawn by the preset's shell executor; empty when isolation is off. */
+  get workerEntries(): Record<string, string> {
+    return this.host.machine.isolateEnvironment ? workerEnvironment(this.host.machine.stateDir, this.path) : {}
+  }
+  /** Publishes those entries as the `workerEnvironment` service the bundle's shell executors read; later calls overwrite its value. */
+  private publish(entries: Record<string, string>): void {
+    const context = this.host.context as unknown as { provide(name: string, value?: unknown): () => void; set(name: string, value: unknown): void }
+    const service = { entries: () => entries }
+    if (!this.published) { this.published = context.provide('workerEnvironment', service); return }
+    context.set('workerEnvironment', service)
+  }
   get deployment(): Deployment {
     if (!this.resolved) throw new Error(`dsh-superagent is waiting for setup: ${this.problem?.detail ?? 'setup has not run'}`)
     return this.resolved
@@ -65,9 +74,10 @@ export class Setup {
     await check.catch((error: unknown) => { if (!(error instanceof SetupError) || error.place === block.slice(7)) throw error })
   }
   async blockCommands(blocked: readonly string[]): Promise<void> {
-    if (this.resolved) await writeEnvironment(this.resolved, blocked)
+    if (this.resolved && this.host.machine.isolateEnvironment) await writeEnvironment(this.resolved, blocked)
   }
-  restore(): void { this.restoreEnvironment?.(); this.restoreEnvironment = undefined }
+  /** Withdraw the published entries: setup failed, so no worker command may carry half a deployment. */
+  restore(): void { this.publish({}) }
   /** Probes CLIs the way worker shells run them, using `stateDir` as `cwd` since it exists even before the repository clone is valid. */
   private probe() {
     const { context, machine, lifetime } = this.host
@@ -88,12 +98,17 @@ export class Setup {
       if (error instanceof SetupError) throw error
       throw new SetupError('environmentFailed', { output: error instanceof Error ? error.message : String(error) })
     }
-    await writeEnvironment(resolved, settings.executor.blockedCommands).catch(machineProblem)
-    this.restoreEnvironment = applyEnvironment(this.variables, machine.stateDir, this.path)
-    await verifyEnvironment(resolved, context.subprocess, lifetime).catch((error: unknown) => {
-      this.restore()
-      machineProblem(error)
-    })
+    // Isolation is what binds workers to the agent account. It is scoped: the entries travel with each worker command, so this
+    // process's own PATH and git configuration are never touched, whether or not a person also works in this profile.
+    const entries = this.workerEntries
+    if (machine.isolateEnvironment) {
+      await writeEnvironment(resolved, settings.executor.blockedCommands).catch(machineProblem)
+      await verifyEnvironment(resolved, context.subprocess, lifetime, entries).catch((error: unknown) => {
+        this.publish({})
+        machineProblem(error)
+      })
+    }
+    this.publish(entries)
     return resolved
   }
 }
